@@ -19,10 +19,11 @@ committed and pushed.
 
 Both modes work on **stock herdr 0.7.5+** (verified end-to-end on 0.8.0); each
 needs a one-line addition to your herdr `config.toml` naming the plugin's tokens
-(see [Install](#install)). Severity is colour-coded — green `✓`, yellow for
-changes, red for conflicts — via a per-token `fg` you control.
+(see [Install](#install)). Each non-zero counter is a separate token, so staged,
+modified, untracked, and conflicted files can all use different colours via a
+per-token `fg` you control.
 
-The status token is compact and only shows what's non-zero:
+The status tokens are compact and only show what's non-zero:
 
 | token | meaning                         |
 |-------|---------------------------------|
@@ -62,12 +63,12 @@ supported: Linux, macOS, and Windows (since plugin 1.5.0; on Windows the plugin
 talks to herdr over its named pipe, and the updater is stopped via a state-dir
 marker file instead of SIGTERM — behaviour is otherwise identical).
 
-**One required step on herdr 0.7.5+**: the status rides a *named metadata token*,
-and herdr only draws tokens its sidebar config asks for. herdr's default rows do
-**not** reference them, so until you add the `$git_clean` / `$git_dirty` /
-`$git_conflict` rows to your own `config.toml` (see
-[herdr 0.7.5+](#herdr-075-native-sidebar-tokens--no-patch-needed) below) the
-plugin runs but **nothing appears**. No patched herdr build is needed.
+**One required step on herdr 0.7.5+**: the status rides *named metadata tokens*,
+and herdr only draws tokens its sidebar config asks for. Herdr's default rows do
+**not** reference them, so until you add the `$git_clean`, `$git_staged`,
+`$git_modified`, `$git_untracked`, and `$git_conflict` rows to your own
+`config.toml` (see [herdr 0.7.5+](#herdr-075-native-sidebar-tokens--no-patch-needed)
+below) the plugin runs but **nothing appears**. No patched herdr build is needed.
 
 ## Usage
 
@@ -152,30 +153,36 @@ tokens (`pane.report_metadata` / `workspace.report_metadata`, replacing the old
 `custom_status`), which you reference as **`$…`** rows in herdr's own
 `config.toml`.
 
-herdr renders a custom token's value as **flat text** — it can't colour it by
-content. So the plugin encodes severity in the token **name**, filling exactly
-one per space and clearing the others: **`$git_clean`** (`✓`), **`$git_dirty`**
-(`+2 ~1 ?3`), or **`$git_conflict`** (`!N`). Give each a `fg` to restore the
-green / yellow / red colour-coding (only the active one ever renders; the rest
-elide):
+Herdr renders a custom token's value as **flat text** — it can't colour parts
+of one token. The plugin therefore publishes one token per counter:
+`$git_clean` (`✓`), `$git_staged` (`+N`), `$git_modified` (`~N`),
+`$git_untracked` (`?N`), and `$git_conflict` (`!N`). Give each a `fg` to choose
+its colour:
 
 ```toml
 [ui.sidebar.spaces]          # sidebar mode → git status under each space
 rows = [
   ["state_icon", "workspace"],
-  ["branch", "git_status",
-    { token = "$git_clean",    fg = "#a6e3a1" },   # fully clean ✓ — green
-    { token = "$git_dirty",    fg = "#f9e2af" },   # +staged ~modified ?untracked — yellow
-    { token = "$git_conflict", fg = "#f38ba8" }],  # !conflicts — red
+  ["branch", "git_status"],
+  [
+    { token = "$git_clean",     fg = "#b8bb26" }, # clean ✓ — green
+    { token = "$git_staged",    fg = "#83a598" }, # staged +N — blue
+    { token = "$git_modified",  fg = "#fabd2f" }, # modified ~N — yellow
+    { token = "$git_untracked", fg = "#8ec07c" }, # untracked ?N — cyan
+    { token = "$git_conflict",  fg = "#fb4934" }, # conflict !N — red
+  ],
 ]
 
 [ui.sidebar.agents]          # agents-panel mode → git status on the agent row
 rows = [
   ["state_icon", "workspace", "tab"],
-  ["agent",
-    { token = "$git_clean",    fg = "#a6e3a1" },
-    { token = "$git_dirty",    fg = "#f9e2af" },
-    { token = "$git_conflict", fg = "#f38ba8" }],
+  [
+    { token = "$git_clean",     fg = "#b8bb26" },
+    { token = "$git_staged",    fg = "#83a598" },
+    { token = "$git_modified",  fg = "#fabd2f" },
+    { token = "$git_untracked", fg = "#8ec07c" },
+    { token = "$git_conflict",  fg = "#fb4934" },
+  ],
 ]
 ```
 
@@ -195,7 +202,7 @@ plugin's `$usage` token — both can render at once. Built-in `branch` /
 `min_herdr_version` stays **0.7.5**: that is still the oldest herdr with every
 API this plugin calls, and diffing herdr's own bundled API schemas (protocol 17
 → 19) shows 0.8.0 changed none of the types used here. 0.8.0 is the version the
-plugin is developed and tested against — both modes, all three severity tokens,
+plugin is developed and tested against — both modes, all five counter tokens,
 the TTL, restart recovery, and worktree grouping are exercised against it.
 
 ## How it works
