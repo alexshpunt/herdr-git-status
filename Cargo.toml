@@ -1,8 +1,8 @@
 [package]
 name = "git-status"
-version = "1.5.0"
+version = "1.6.0"
 edition = "2021"
-description = "Per-space git working-tree status in the herdr sidebar (agents panel on stock herdr; spaces card on patched builds)."
+description = "Per-space Git working-tree status with independently styled counters in the Herdr sidebar."
 license = "MIT"
 
 # Binary target inherits the package name => target/release/git-status,

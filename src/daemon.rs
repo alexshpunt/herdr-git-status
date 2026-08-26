@@ -33,19 +33,27 @@ use crate::git;
 use crate::herdr::{self, Herdr};
 use crate::model::Space;
 
-/// Named metadata tokens the updater pushes, one per [`git::Severity`], so herdr
-/// can colour each independently via its per-token sidebar style — green clean,
-/// yellow dirty, red conflict. herdr renders a custom token's value as flat text
-/// (no ANSI, no content-based colour), so severity has to live in the token
-/// *name*: exactly one is set per space at a time and the other two are cleared.
-/// Reference them in herdr's `config.toml` as `$git_clean` / `$git_dirty` /
-/// `$git_conflict`.
+/// Named metadata tokens the updater pushes. Herdr renders a custom token as
+/// flat text, so each counter gets its own token and can have its own colour in
+/// the sidebar configuration. Reference these as `$git_staged`, `$git_modified`,
+/// `$git_untracked`, `$git_conflict`, and `$git_clean`.
 pub const TOKEN_CLEAN: &str = "git_clean";
-pub const TOKEN_DIRTY: &str = "git_dirty";
+pub const TOKEN_STAGED: &str = "git_staged";
+pub const TOKEN_MODIFIED: &str = "git_modified";
+pub const TOKEN_UNTRACKED: &str = "git_untracked";
 pub const TOKEN_CONFLICT: &str = "git_conflict";
-/// Every status token name, for clearing the inactive ones (and sweeping on
-/// shutdown/disable without needing to know which was active).
-pub const STATUS_TOKENS: [&str; 3] = [TOKEN_CLEAN, TOKEN_DIRTY, TOKEN_CONFLICT];
+/// Old aggregate token, cleared so upgrades do not leave a duplicate row.
+const TOKEN_DIRTY_LEGACY: &str = "git_dirty";
+/// Every status token name, including the pre-1.6 aggregate token, for sweeping
+/// shutdown/disable state without needing to know which tokens were active.
+pub const STATUS_TOKENS: [&str; 6] = [
+    TOKEN_CLEAN,
+    TOKEN_STAGED,
+    TOKEN_MODIFIED,
+    TOKEN_UNTRACKED,
+    TOKEN_CONFLICT,
+    TOKEN_DIRTY_LEGACY,
+];
 
 /// Largest `ttl_ms` herdr accepts on `pane.report_metadata` /
 /// `workspace.report_metadata` (24h — `ttl_ms.maximum` in `herdr api schema`).
@@ -70,28 +78,47 @@ fn status_ttl_ms(interval_seconds: u64) -> u64 {
     interval_seconds.saturating_mul(3_000).min(MAX_TTL_MS)
 }
 
-/// The status token a non-empty status for `g` is pushed onto, chosen by
-/// [`git::severity`] so the colour matches the terminal dashboard's cell.
-fn status_token_name(g: &crate::model::GitStatus) -> &'static str {
-    match git::severity(g) {
-        git::Severity::Conflict => TOKEN_CONFLICT,
-        git::Severity::Dirty => TOKEN_DIRTY,
-        git::Severity::Clean => TOKEN_CLEAN,
+/// Return the independently styled metadata values for one workspace.
+fn status_entries(sp: &Space, config: &Config) -> Vec<(&'static str, String)> {
+    let g = &sp.git;
+    if !g.is_repo || (g.is_clean() && !g.is_fully_clean()) {
+        return Vec::new();
     }
+    if g.is_fully_clean() {
+        return config
+            .clean_checkmark
+            .then(|| (TOKEN_CLEAN, git::CLEAN_MARK.to_string()))
+            .into_iter()
+            .collect();
+    }
+
+    let mut entries = Vec::with_capacity(4);
+    if g.staged > 0 {
+        entries.push((TOKEN_STAGED, format!("+{}", g.staged)));
+    }
+    if g.modified > 0 {
+        entries.push((TOKEN_MODIFIED, format!("~{}", g.modified)));
+    }
+    if g.untracked > 0 {
+        entries.push((TOKEN_UNTRACKED, format!("?{}", g.untracked)));
+    }
+    if g.conflicts > 0 {
+        entries.push((TOKEN_CONFLICT, format!("!{}", g.conflicts)));
+    }
+    entries
 }
 
 /// Panes/workspaces we have pushed status onto this run, so shutdown can clear
-/// them. The stored value is the currently-set status token, so a severity flip
-/// (e.g. dirty → conflict) clears the previous token before setting the new one.
+/// them. Each entry stores all active status tokens so counter changes clear
+/// only the tokens that disappeared.
 #[derive(Debug, Default)]
 pub struct Tracked {
     /// Panes carrying our pseudo-agent (released, not TTL'd).
     pub pseudo: HashSet<String>,
-    /// Pane id → its active TTL'd status token (agents-panel mode).
-    pub metadata: HashMap<String, &'static str>,
-    /// Workspace id → its active TTL'd status token (sidebar mode → the spaces
-    /// card, which renders workspace tokens rather than pane tokens).
-    pub workspaces: HashMap<String, &'static str>,
+    /// Pane id → active TTL'd status tokens (agents-panel mode).
+    pub metadata: HashMap<String, HashSet<&'static str>>,
+    /// Workspace id → active TTL'd status tokens (sidebar mode).
+    pub workspaces: HashMap<String, HashSet<&'static str>>,
 }
 
 /// PID of a live updater daemon, or `None` (missing pid file / dead process /
@@ -290,13 +317,12 @@ pub fn disable_updater() -> crate::Result<()> {
             let mut sweep = Tracked::default();
             for sp in &spaces {
                 sweep.pseudo.extend(sp.pseudo_panes.iter().cloned());
-                // The stored token is a don't-care here: clear_all sweeps every
-                // STATUS_TOKENS name per id, so a dead daemon's stale token of
-                // any severity is cleared regardless of which we record.
+                // clear_all sweeps every STATUS_TOKENS name per id, so the
+                // stored active set is irrelevant during a disable sweep.
                 for pane in sp.agent_panes.iter().chain(&sp.spare_panes) {
-                    sweep.metadata.insert(pane.clone(), TOKEN_DIRTY);
+                    sweep.metadata.entry(pane.clone()).or_default();
                 }
-                sweep.workspaces.insert(sp.id.clone(), TOKEN_DIRTY);
+                sweep.workspaces.entry(sp.id.clone()).or_default();
             }
             clear_all(&mut client, &sweep);
         }
@@ -318,102 +344,53 @@ pub fn toggle_updater() -> crate::Result<()> {
 /// The status string pushed for a space: [`git::status_token`] — the dirty
 /// token, or `✓` for a fully clean repo — unless the user opted out via
 /// `clean_checkmark = false`, which restores the dirty-token-only behaviour.
-fn space_status(sp: &Space, config: &Config) -> String {
-    if config.clean_checkmark {
-        git::status_token(&sp.git)
-    } else {
-        git::token(&sp.git)
-    }
-}
-
-/// Push each space's git status onto a pane, mode-dependent, recording the
-/// touched panes in `tracked`.
-///
-/// A space with an empty status — non-repo, clean-but-diverged, or any clean
-/// tree when `clean_checkmark = false` — has its row withdrawn: in sidebar mode
-/// any status we previously set is cleared; in agents-panel mode the
-/// pseudo-agent is released. Everything else reports its status — the dirty
-/// token, or `✓` for a fully clean repo.
-///
-/// The two modes are strictly separate about WHERE they write: agents-panel mode
-/// only ever claims a spare pane as a "git" pseudo-agent and never writes
-/// spaces-card metadata (a space with no spare pane simply shows nothing, so it
-/// can't collide with a status-row plugin like space-usage); sidebar mode writes
-/// TTL'd metadata on the first spare (else agent) pane.
+/// Push each space's Git counters as independently styled metadata tokens.
 pub fn push_statuses(client: &mut Herdr, spaces: &[Space], config: &Config, tracked: &mut Tracked) {
     let source = config::plugin_id();
     let ttl_ms = status_ttl_ms(config.interval_seconds);
 
     for sp in spaces {
-        let status = space_status(sp, config);
+        let entries = status_entries(sp, config);
+        let active: HashSet<&'static str> = entries.iter().map(|(token, _)| *token).collect();
 
         if config.mode == Mode::AgentsPanel {
-            // Drop stale claims from earlier runs so a space keeps one entry.
             for extra in sp.pseudo_panes.iter().skip(1) {
                 release_pseudo(client, extra, &source, tracked);
             }
-            // agents-panel mode ONLY claims a spare pane as a "git" pseudo-agent;
-            // it must NEVER write spaces-card metadata. A space with no spare
-            // (agent-only) pane therefore surfaces nothing here — otherwise the
-            // fallback would write onto an agent pane and fight the space-usage
-            // plugin for the single status row, and the two would flip-flop every
-            // refresh. So this branch always ends the iteration; the metadata
-            // block below is sidebar-mode only.
             if let Some(pane) = sp.pseudo_panes.first().or_else(|| sp.spare_panes.first()) {
-                if status.is_empty() {
-                    release_pseudo(client, pane, &source, tracked); // clean → no entry
-                    if let Some(prev) = tracked.metadata.remove(pane) {
-                        let _ = client.clear_metadata_status(pane, &source, prev);
-                    }
-                } else if client
-                    .report_agent(pane, &source, PSEUDO_AGENT, "idle")
-                    .is_ok()
-                {
+                if active.is_empty() {
+                    release_pseudo(client, pane, &source, tracked);
+                    clear_pane_tokens(client, pane, &source, tracked.metadata.remove(pane));
+                } else if client.report_agent(pane, &source, PSEUDO_AGENT, "idle").is_ok() {
                     tracked.pseudo.insert(pane.clone());
-                    // 0.7.5: report_agent only claims the entry; the status text
-                    // rides a severity-named token (`$git_clean` / `$git_dirty` /
-                    // `$git_conflict`) so herdr can colour it. Named tokens are
-                    // independent, so this never collides with the space-usage
-                    // plugin's `usage` token.
-                    let token = status_token_name(&sp.git);
-                    clear_stale_pane_token(client, pane, &source, token, tracked);
-                    if client
-                        .report_metadata_status(pane, &source, token, &status, ttl_ms)
-                        .is_ok()
-                    {
-                        tracked.metadata.insert(pane.clone(), token);
+                    let previous = tracked.metadata.get(pane);
+                    clear_stale_pane_tokens(client, pane, &source, previous, &active);
+                    for (token, value) in &entries {
+                        let _ = client.report_metadata_status(pane, &source, token, value, ttl_ms);
                     }
+                    tracked.metadata.insert(pane.clone(), active.clone());
                 }
-                // A report_agent failure means the pane just closed; do nothing
-                // this cycle (the next refresh re-evaluates) rather than falling
-                // back to metadata on an agent pane.
             }
             continue;
         }
 
-        // sidebar mode: release pseudo-agents left over from agents-panel mode.
+        // Sidebar mode uses workspace tokens; remove old pseudo-agents and the
+        // legacy aggregate token left by plugin versions before 1.6.
         for pane_id in &sp.pseudo_panes {
             release_pseudo(client, pane_id, &source, tracked);
+            let _ = client.clear_metadata_status(pane_id, &source, TOKEN_DIRTY_LEGACY);
         }
+        let _ = client.workspace_clear_metadata(&sp.id, &source, TOKEN_DIRTY_LEGACY);
 
-        // 0.7.5: the spaces card renders WORKSPACE tokens (`[ui.sidebar.spaces]`
-        // `$git_clean` / `$git_dirty` / `$git_conflict`), not pane tokens — so
-        // report at the workspace level.
-        if status.is_empty() {
-            // clean → clear a token we previously set (idempotent; skip if we
-            // never set one, so always-clean spaces cost no extra calls).
-            if let Some(prev) = tracked.workspaces.remove(&sp.id) {
-                let _ = client.workspace_clear_metadata(&sp.id, &source, prev);
-            }
+        if active.is_empty() {
+            clear_workspace_tokens(client, &sp.id, &source, tracked.workspaces.remove(&sp.id));
         } else {
-            let token = status_token_name(&sp.git);
-            clear_stale_workspace_token(client, &sp.id, &source, token, tracked);
-            if client
-                .workspace_report_metadata(&sp.id, &source, token, &status, ttl_ms)
-                .is_ok()
-            {
-                tracked.workspaces.insert(sp.id.clone(), token);
+            let previous = tracked.workspaces.get(&sp.id);
+            clear_stale_workspace_tokens(client, &sp.id, &source, previous, &active);
+            for (token, value) in &entries {
+                let _ = client.workspace_report_metadata(&sp.id, &source, token, value, ttl_ms);
             }
+            tracked.workspaces.insert(sp.id.clone(), active);
         }
     }
 }
@@ -440,33 +417,60 @@ pub fn clear_all(client: &mut Herdr, tracked: &Tracked) {
     }
 }
 
-/// Clear a pane's previously-set status token when this cycle's severity picks a
-/// different one, so a dirty → conflict flip never leaves two tokens lit.
-fn clear_stale_pane_token(
+/// Clear pane tokens that disappeared since the previous refresh.
+fn clear_stale_pane_tokens(
     client: &mut Herdr,
     pane: &str,
     source: &str,
-    token: &str,
-    tracked: &mut Tracked,
+    previous: Option<&HashSet<&'static str>>,
+    active: &HashSet<&'static str>,
 ) {
-    if let Some(prev) = tracked.metadata.get(pane).copied() {
-        if prev != token {
-            let _ = client.clear_metadata_status(pane, source, prev);
+    if let Some(previous) = previous {
+        for token in previous.difference(active) {
+            let _ = client.clear_metadata_status(pane, source, token);
+        }
+        let _ = client.clear_metadata_status(pane, source, TOKEN_DIRTY_LEGACY);
+    }
+}
+
+/// Clear workspace tokens that disappeared since the previous refresh.
+fn clear_stale_workspace_tokens(
+    client: &mut Herdr,
+    workspace_id: &str,
+    source: &str,
+    previous: Option<&HashSet<&'static str>>,
+    active: &HashSet<&'static str>,
+) {
+    if let Some(previous) = previous {
+        for token in previous.difference(active) {
+            let _ = client.workspace_clear_metadata(workspace_id, source, token);
+        }
+        let _ = client.workspace_clear_metadata(workspace_id, source, TOKEN_DIRTY_LEGACY);
+    }
+}
+
+fn clear_pane_tokens(
+    client: &mut Herdr,
+    pane: &str,
+    source: &str,
+    previous: Option<HashSet<&'static str>>,
+) {
+    if previous.is_some() {
+        for token in STATUS_TOKENS {
+            let _ = client.clear_metadata_status(pane, source, token);
         }
     }
 }
 
-/// Workspace-level counterpart of [`clear_stale_pane_token`] (sidebar mode).
-fn clear_stale_workspace_token(
+fn clear_workspace_tokens(
     client: &mut Herdr,
     workspace_id: &str,
     source: &str,
-    token: &str,
-    tracked: &mut Tracked,
+    previous: Option<HashSet<&'static str>>,
 ) {
-    if let Some(prev) = tracked.workspaces.get(workspace_id).copied() {
-        if prev != token {
-            let _ = client.workspace_clear_metadata(workspace_id, source, prev);
+    if previous.is_some() {
+        for token in STATUS_TOKENS {
+            let _ = client.workspace_clear_metadata(workspace_id, source, token);
         }
     }
 }
@@ -743,21 +747,23 @@ mod tests {
     }
 
     #[test]
-    fn dirty_space_produces_a_token() {
-        let sp = dirty_space("repo", &["pane-1"]);
-        assert_eq!(space_status(&sp, &Config::default()), "~2");
+    fn dirty_space_produces_independent_counter_tokens() {
+        let mut sp = dirty_space("repo", &["pane-1"]);
+        sp.git.staged = 1;
+        sp.git.untracked = 3;
+        assert_eq!(
+            status_entries(&sp, &Config::default()),
+            vec![
+                (TOKEN_STAGED, "+1".to_string()),
+                (TOKEN_MODIFIED, "~2".to_string()),
+                (TOKEN_UNTRACKED, "?3".to_string()),
+            ]
+        );
     }
 
     #[test]
-    fn status_token_name_maps_severity_to_a_coloured_token() {
-        // Fully clean (the ✓) → the green clean token.
-        let clean = fully_clean_space("repo");
-        assert_eq!(status_token_name(&clean.git), TOKEN_CLEAN);
-        // Dirty, no conflicts → the yellow dirty token.
-        let dirty = dirty_space("repo", &[]);
-        assert_eq!(status_token_name(&dirty.git), TOKEN_DIRTY);
-        // A conflict → the red conflict token, outranking other changes.
-        let conflict = Space {
+    fn conflict_counter_is_reported_alongside_other_changes() {
+        let sp = Space {
             git: GitStatus {
                 is_repo: true,
                 staged: 1,
@@ -766,18 +772,37 @@ mod tests {
             },
             ..Default::default()
         };
-        assert_eq!(status_token_name(&conflict.git), TOKEN_CONFLICT);
+        assert_eq!(
+            status_entries(&sp, &Config::default()),
+            vec![
+                (TOKEN_STAGED, "+1".to_string()),
+                (TOKEN_CONFLICT, "!2".to_string()),
+            ]
+        );
     }
 
     #[test]
-    fn status_tokens_are_the_three_severity_names() {
-        assert_eq!(STATUS_TOKENS, [TOKEN_CLEAN, TOKEN_DIRTY, TOKEN_CONFLICT]);
+    fn status_tokens_include_each_counter_and_legacy_cleanup_token() {
+        assert_eq!(
+            STATUS_TOKENS,
+            [
+                TOKEN_CLEAN,
+                TOKEN_STAGED,
+                TOKEN_MODIFIED,
+                TOKEN_UNTRACKED,
+                TOKEN_CONFLICT,
+                TOKEN_DIRTY_LEGACY,
+            ]
+        );
     }
 
     #[test]
     fn fully_clean_space_pushes_check_mark_by_default() {
         let sp = fully_clean_space("repo");
-        assert_eq!(space_status(&sp, &Config::default()), git::CLEAN_MARK);
+        assert_eq!(
+            status_entries(&sp, &Config::default()),
+            vec![(TOKEN_CLEAN, git::CLEAN_MARK.to_string())]
+        );
     }
 
     #[test]
@@ -787,7 +812,7 @@ mod tests {
             clean_checkmark: false,
             ..Config::default()
         };
-        assert!(space_status(&sp, &config).is_empty());
+        assert!(status_entries(&sp, &config).is_empty());
     }
 
     #[test]
@@ -795,13 +820,13 @@ mod tests {
         // herdr's branch row owns the ↑/↓ story; the status is withdrawn, not ✓.
         let mut sp = fully_clean_space("repo");
         sp.git.ahead = 2;
-        assert!(space_status(&sp, &Config::default()).is_empty());
+        assert!(status_entries(&sp, &Config::default()).is_empty());
     }
 
     #[test]
     fn non_repo_space_status_is_empty() {
         let sp = Space::default(); // is_repo = false
-        assert!(space_status(&sp, &Config::default()).is_empty());
+        assert!(status_entries(&sp, &Config::default()).is_empty());
     }
 
     // ---- metadata TTL --------------------------------------------------------

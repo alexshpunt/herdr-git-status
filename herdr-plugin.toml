@@ -13,7 +13,7 @@
 
 id = "ez-corp.git-status"
 name = "Git Status"
-version = "1.5.0"
+version = "1.6.0"
 # Oldest herdr with every API this plugin calls: the `tokens` metadata API on
 # `pane.report_metadata` / `workspace.report_metadata`, and `pane.report_agent`
 # without `custom_status` — all 0.7.5. Diffing the two bundled API schemas
@@ -61,10 +61,10 @@ contexts = ["workspace"]
 command = ["./target/release/git-status", "--once"]
 
 # Status updater: a background daemon that surfaces each space's git status as
-# a "git" pseudo-agent row in the agents panel (default mode, stock herdr), or
-# as display-only metadata on a spare shell pane that a patched herdr renders in
-# the spaces card (sidebar mode — see the README). Statuses carry a TTL, so they
-# self-clear if the daemon dies.
+# a "git" pseudo-agent row in the agents panel (default mode), or as named
+# workspace metadata tokens in the spaces card (sidebar mode). Each counter has
+# its own token so the sidebar can style them independently. Statuses carry a
+# TTL, so they self-clear if the daemon dies.
 [[actions]]
 id = "status-toggle"
 title = "Toggle git status updater"
